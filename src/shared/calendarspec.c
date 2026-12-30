@@ -1471,9 +1471,84 @@ static int find_next(const CalendarSpec *spec, struct tm *tm, usec_t *usec) {
                                  "Infinite loop in calendar calculation: %s", strna(s));
 }
 
-static int calendar_spec_next_usec_impl(const CalendarSpec *spec, usec_t usec, usec_t *ret_next) {
-        usec_t tm_usec;
+/* The longest repeated period we look for when the clock is set back. It is one hour almost everywhere, and
+ * two hours at most in current time zones. */
+#define REPEATED_PERIOD_MAX (3 * USEC_PER_HOUR)
+
+static int get_gmtoff(usec_t usec, usec_t *ret) {
         struct tm tm;
+        int r;
+
+        assert(ret);
+
+        r = localtime_or_gmtime_usec(usec, /* utc= */ false, &tm);
+        if (r < 0)
+                return r;
+
+        /* Shift the offset so that it is never negative, we only need differences. */
+        *ret = (usec_t) (tm.tm_gmtoff + 24 * 60 * 60) * USEC_PER_SEC;
+        return 0;
+}
+
+static int find_repeated_period(usec_t usec, usec_t *ret_begin, usec_t *ret_length) {
+        usec_t before, after, offset;
+        int r;
+
+        assert(ret_begin);
+        assert(ret_length);
+
+        /* Looks for a point near the specified time at which the clock is set back, e.g. at the end of
+         * daylight saving time. The local times of the *ret_length µs before *ret_begin are then repeated in
+         * the *ret_length µs after it. Returns 0 if there is no such point. */
+
+        usec_t lo = usec_sub_unsigned(usec, REPEATED_PERIOD_MAX), hi = usec_add(usec, REPEATED_PERIOD_MAX);
+
+        r = get_gmtoff(lo, &before);
+        if (r < 0)
+                return r;
+        r = get_gmtoff(hi, &after);
+        if (r < 0)
+                return r;
+
+        if (before <= after || before - after > REPEATED_PERIOD_MAX)
+                return 0;
+
+        lo /= USEC_PER_SEC;
+        hi /= USEC_PER_SEC;
+        while (hi - lo > 1) {
+                usec_t mid = lo + (hi - lo) / 2;
+
+                r = get_gmtoff(mid * USEC_PER_SEC, &offset);
+                if (r < 0)
+                        return r;
+                if (offset == before)
+                        lo = mid;
+                else
+                        hi = mid;
+        }
+
+        *ret_begin = hi * USEC_PER_SEC;
+        *ret_length = before - after;
+        return 1;
+}
+
+static bool hour_is_contiguous(const CalendarSpec *spec, int hour) {
+        assert(spec);
+
+        /* Returns true if the specified hour is matched by "*" or by a range such as "0..4", i.e. if the
+         * expression asks for every hour and not for this one in particular. */
+
+        if (!spec->hour)
+                return true;
+
+        for (const CalendarComponent *c = spec->hour; c; c = c->next)
+                if (c->repeat == 1 && hour >= c->start && (c->stop < 0 || hour <= c->stop))
+                        return true;
+
+        return false;
+}
+
+static int calendar_spec_next_usec_impl(const CalendarSpec *spec, usec_t usec, usec_t *ret_next) {
         int r;
 
         assert(spec);
@@ -1482,24 +1557,68 @@ static int calendar_spec_next_usec_impl(const CalendarSpec *spec, usec_t usec, u
                 return -EINVAL;
 
         usec++;
-        r = localtime_or_gmtime_usec(usec, spec->utc, &tm);
-        if (r < 0)
-                return r;
-        tm_usec = usec % USEC_PER_SEC;
 
-        r = find_next(spec, &tm, &tm_usec);
-        if (r < 0)
-                return r;
+        for (unsigned iteration = 0; iteration < MAX_CALENDAR_ITERATIONS; iteration++) {
+                usec_t tm_usec, next, begin, length;
+                struct tm tm;
 
-        usec_t t;
-        r = mktime_or_timegm_usec(&tm, spec->utc, &t);
-        if (r < 0)
-                return r;
+                r = localtime_or_gmtime_usec(usec, spec->utc, &tm);
+                if (r < 0)
+                        return r;
+                tm_usec = usec % USEC_PER_SEC;
 
-        if (ret_next)
-                *ret_next = t + tm_usec;
+                r = find_next(spec, &tm, &tm_usec);
+                if (r < 0)
+                        return r;
 
-        return 0;
+                int hour = tm.tm_hour, seconds = tm.tm_min * 60 + tm.tm_sec;
+
+                r = mktime_or_timegm_usec(&tm, spec->utc, &next);
+                if (r < 0)
+                        return r;
+                next += tm_usec;
+
+                if (spec->utc || spec->dst >= 0)
+                        goto finish;
+
+                /* find_next() only looks at the local time. When the clock is set back, some local times
+                 * exist twice, and mktime() may return either of the two. Start with the first one. */
+                r = find_repeated_period(next, &begin, &length);
+                if (r < 0)
+                        return r;
+                if (r > 0 && next >= begin && next - begin < length)
+                        next -= length;
+
+                if (next >= usec) {
+                        /* If the clock is set back before that, then find_next() missed the local times that
+                         * are repeated, because they are not later than the one we started with. */
+                        r = find_repeated_period(usec, &begin, &length);
+                        if (r < 0)
+                                return r;
+                        if (r > 0 && usec < begin && next >= begin) {
+                                usec = begin;
+                                continue;
+                        }
+
+                        goto finish;
+                }
+
+                /* The first one is over, only the second one is left. Use it if the expression matches every
+                 * hour, so that e.g. "minutely" elapses each minute. But "02:30" shall elapse once a day. */
+                next += length;
+                if (hour_is_contiguous(spec, hour))
+                        goto finish;
+
+                usec = MIN(next - tm_usec + (60 * 60 - seconds) * USEC_PER_SEC, begin + length);
+                continue;
+
+        finish:
+                if (ret_next)
+                        *ret_next = next;
+                return 0;
+        }
+
+        return -EDEADLK;
 }
 
 int calendar_spec_next_usec(const CalendarSpec *spec, usec_t usec, usec_t *ret_next) {

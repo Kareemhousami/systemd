@@ -241,6 +241,22 @@ TEST(calendar_spec_next) {
         test_next("Sun *-*-* 01:00:00 Europe/Dublin", "IST", 1616412478000000, 1617494400000000);
         /* Europe/Dublin TZ that moves DST backwards */
         test_next("hourly", "IST-1GMT-0,M10.5.0/1,M3.5.0/1", 1743292800000000, 1743296400000000);
+        /* When the clock is set back, expressions that match every hour also elapse in the repeated hour, see issue
+         * #8647. 02:59 CEST → 02:00 CET */
+        test_next("minutely", "Europe/Berlin", 1792889940000000, 1792890000000000);
+        test_next("hourly", "Europe/Berlin", 1792886400000000, 1792890000000000);
+        test_next("*:30", "Europe/Berlin", 1792888200000000, 1792891800000000);
+        test_next("*:30", "Europe/Berlin", 1792891800000000, 1792895400000000);
+        test_next("00..04:30", "Europe/Berlin", 1792888200000000, 1792891800000000);
+        test_next("*:00/15", "Australia/Lord_Howe", 1775313900000000, 1775314800000000);
+        /* Expressions that match a particular hour elapse only once, even when started in the repeated hour */
+        test_next("02:30", "Europe/Berlin", 1792882800000000, 1792888200000000);
+        test_next("02:30", "Europe/Berlin", 1792888200000000, 1792978200000000);
+        test_next("02:30", "Europe/Berlin", 1792890300000000, 1792978200000000);
+        test_next("00/2:30", "Europe/Berlin", 1792888200000000, 1792899000000000);
+        test_next("daily", "America/Havana", 1730606400000000, 1730696400000000);
+        /* The clock was set back at 00:01, hence 00:10 was not repeated */
+        test_next("00:00/10", "America/St_Johns", 1162089000000000, 1162093200000000);
         /* Check when the year changes, see issue #40260 */
         test_next("*-*-1/11 23:00:00 UTC", "", 1763938800000000, 1764630000000000);
         test_next("*-*-1/11 23:00:00 UTC", "", 1766530800000000, 1767308400000000);

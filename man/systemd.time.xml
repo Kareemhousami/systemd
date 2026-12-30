@@ -255,6 +255,11 @@ tomorrow Pacific/Auckland → Thu 2012-11-23 19:00:00
     the local timezone, similar to the supported syntax of timestamps (see above), or the timezone
     in the IANA timezone database format (also see above).</para>
 
+    <para>When the clock is set back, for example at the end of daylight saving time, some local times occur
+    twice. Expressions that match every hour, i.e. where the hour is specified as <literal>*</literal> or as a
+    range such as <literal>00..04</literal>, elapse both times. All other expressions elapse only the first
+    time, so that for example <literal>02:30</literal> elapses once on that day.</para>
+
   <para>The following special expressions may be used as shorthands for longer normalized forms:</para>
 
     <programlisting>    minutely → *-*-* *:*:00
