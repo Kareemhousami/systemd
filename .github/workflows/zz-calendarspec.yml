@@ -1,0 +1,26 @@
+name: calendarspec
+on: {push: {branches: ['ci/calendarspec']}}
+permissions: {contents: read}
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with: {fetch-depth: 3}
+      - run: |
+          printf 'Types: deb-src\nURIs: http://archive.ubuntu.com/ubuntu/\nSuites: noble noble-updates\nComponents: main universe\nSigned-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg\n' | sudo tee /etc/apt/sources.list.d/src.sources >/dev/null
+          sudo apt-get update -q >/dev/null
+          sudo apt-get build-dep -y systemd >/dev/null; pip install --break-system-packages -q 'meson>=1.4' jinja2 || true; meson --version
+          git checkout -q HEAD~1; git log -1 --format=%h
+          meson setup b -Dmode=developer --werror >/dev/null 2>&1 || meson setup b | tail -30
+          ninja -C b test-calendarspec systemd-analyze 2>&1 | tail -4; cp b/systemd-analyze /tmp/new-analyze
+          b/test-calendarspec > /tmp/t.log 2>&1 && echo "NEW: test-calendarspec PASS" || { tail -20 /tmp/t.log; echo FAIL; exit 1; }
+          for tz in Europe/Berlin Asia/Beirut UTC America/New_York; do TZ=$tz b/test-calendarspec >/dev/null 2>&1 && echo "pass with TZ=$tz"; done
+          mkdir /tmp/newlibs; find b -name "libsystemd-*.so*" -type f -exec cp {} /tmp/newlibs/ \;
+          git show HEAD~1:src/shared/calendarspec.c > src/shared/calendarspec.c; ninja -C b test-calendarspec systemd-analyze 2>&1 | tail -1
+          b/test-calendarspec > /tmp/o.log 2>&1 && echo "OLD: passes?!" || { echo "OLD: fails as expected:"; tail -3 /tmp/o.log; }
+          for s in minutely hourly 02:30; do for w in old new; do echo "== $w $s"; [ $w = old ] && L=b/src/shared:b/src/core:b || L=/tmp/newlibs; [ $w = old ] && A=b/systemd-analyze || A=/tmp/new-analyze
+          TZ=Europe/Berlin LD_LIBRARY_PATH=$L $A calendar --base-time='2026-10-25 01:59:30 CEST' --iterations=4 "$s" | grep -E 'elapse|Iteration' ; done; done
+          TZ=Europe/Berlin LD_LIBRARY_PATH=/tmp/newlibs /tmp/new-analyze calendar --base-time='2026-10-25 02:58:30 CEST' --iterations=4 minutely | grep -E 'elapse|Iter'
+          git checkout -q src; ninja -C b man/systemd.time.7 2>&1 | tail -1; man -l b/man/systemd.time.7 2>/dev/null | grep -A5 'clock is set back' || true
